@@ -1,16 +1,17 @@
 import json
+import os
 import re
+from datetime import datetime, timezone
 from uuid import UUID
 
 import fakeredis.aioredis
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
-from app.database import Base
 from app.mini.auth.api import create_app
+from app.mini.auth.limiter import DailyLimitExceeded, consume_daily_attempt
 from app.mini.auth.models import MiniUser, StaffReviewEvent
 from stubs.crm import InMemoryCrmStub, MemberContact
 
@@ -30,12 +31,33 @@ class FakeExchanger:
 
 @pytest.fixture
 async def context():
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    Base.metadata.create_all(engine)
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        pytest.fail("DATABASE_URL must point to the PostgreSQL 16 test database")
+    if not database_url.startswith("postgresql+psycopg://"):
+        pytest.fail("DATABASE_URL must use postgresql+psycopg://")
+
+    engine = create_engine(database_url, pool_pre_ping=True)
+    with engine.connect() as connection:
+        version_num = connection.scalar(text("SHOW server_version_num"))
+        if int(version_num) < 160000 or int(version_num) >= 170000:
+            pytest.fail(f"PostgreSQL 16 required; connected version number is {version_num}")
+        if not inspect(connection).has_table("alembic_version"):
+            pytest.fail("Run `alembic upgrade head` before pytest")
+        revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
+        if revision != "0001_phone_verification":
+            pytest.fail(f"Expected migration 0001_phone_verification, found {revision}")
+
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory.begin() as session:
+        session.query(StaffReviewEvent).delete()
+        session.query(MiniUser).delete()
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     yield engine, factory, redis
     await redis.aclose()
+    with factory.begin() as session:
+        session.query(StaffReviewEvent).delete()
+        session.query(MiniUser).delete()
     engine.dispose()
 
 
@@ -101,6 +123,20 @@ async def test_required_phone_verification_scenarios(context, scenario, caplog):
         assert MASK_PATTERN.search(caplog.text) is None
     finally:
         await client.aclose()
+
+
+async def test_daily_limit_resets_on_the_next_utc_calendar_day():
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        day_one = datetime(2026, 12, 2, 23, 59, tzinfo=timezone.utc)
+        day_two = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
+        for _ in range(5):
+            await consume_daily_attempt(redis, OPENID, now=day_one)
+        with pytest.raises(DailyLimitExceeded):
+            await consume_daily_attempt(redis, OPENID, now=day_one)
+        assert await consume_daily_attempt(redis, OPENID, now=day_two) == 1
+    finally:
+        await redis.aclose()
 
 
 async def test_capture_all_application_logs_without_plaintext_phone(context, caplog):

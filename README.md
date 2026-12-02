@@ -38,10 +38,14 @@ The phone number returned from WeChat is used in memory for the CRM lookup and H
 
 ## Tests
 
-Tests use SQLite, fakeredis, and mocked WeChat/CRM adapters. They need no running PostgreSQL, Redis or external services.
+Phone verification tests require PostgreSQL 16 and `DATABASE_URL` using the `postgresql+psycopg://` scheme. They refuse SQLite, other PostgreSQL major versions, and databases without the expected Alembic revision. CRM and WeChat remain local stubs; the token concurrency tests use fakeredis.
+
+Create a dedicated test database, set `DATABASE_URL`, then run:
 
 ```sh
+pip install -r requirements.txt
+alembic upgrade head
 python -m pytest -q
 ```
 
-Latest local test result: `8 passed in 3.60s` with Python 3.14.3 and pytest 9.2.0.
+The test fixture checks the connected PostgreSQL server version and migration revision, and clears test rows before and after each fixture. It includes a UTC calendar-day rollover test for the five-attempt limit.
