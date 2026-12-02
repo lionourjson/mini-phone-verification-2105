@@ -45,8 +45,8 @@ async def context():
         if not inspect(connection).has_table("alembic_version"):
             pytest.fail("Run `alembic upgrade head` before pytest")
         revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
-        if revision != "0001_phone_verification":
-            pytest.fail(f"Expected migration 0001_phone_verification, found {revision}")
+        if revision != "0002_unique_member_contact":
+            pytest.fail(f"Expected migration 0002_unique_member_contact, found {revision}")
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as session:
@@ -113,6 +113,11 @@ async def test_required_phone_verification_scenarios(context, scenario, caplog):
                 assert response.status_code == 200
                 assert response.json()["reason"] == "MEMBERSHIP_EXPIRED"
                 assert response.json()["matched"] is False
+                user = factory().scalar(select(MiniUser).where(MiniUser.openid == OPENID))
+                assert user.auth_status == "unverified"
+                assert user.member_contact_id is None
+                assert user.enterprise_id is None
+                assert user.enterprise_role is None
             else:
                 assert response.status_code == 409
                 assert response.json()["detail"]["reason"] == "CONTACT_ALREADY_BOUND"
@@ -121,6 +126,45 @@ async def test_required_phone_verification_scenarios(context, scenario, caplog):
             assert_response_has_no_phone(response)
         assert PHONE not in caplog.text
         assert MASK_PATTERN.search(caplog.text) is None
+    finally:
+        await client.aclose()
+
+
+async def test_postgresql_unique_contact_conflict_returns_409_and_records_event(context):
+    _, factory, _ = context
+    contact_id = "contact-unique-conflict"
+    with factory.begin() as session:
+        session.add(MiniUser(
+            org_id=ORG, site_id=SITE, openid="existing-bound-openid",
+            phone_hash="f" * 64, auth_status="verified",
+            member_contact_id=contact_id, enterprise_id="enterprise-existing",
+            enterprise_role="member", created_by="existing-bound-openid",
+        ))
+
+    client, _ = await client_for(
+        context, MemberContact(contact_id, "enterprise-race", "虚构企业丁", True, False)
+    )
+    try:
+        response = await client.post(
+            "/api/mini/auth/phone-verify",
+            headers={"X-Openid": "fake-openid-race"},
+            json={"phone_code": "fake-phone-code"},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["reason"] == "CONTACT_ALREADY_BOUND"
+        assert_response_has_no_phone(response)
+        with factory() as session:
+            conflicting_user = session.scalar(
+                select(MiniUser).where(MiniUser.openid == "fake-openid-race")
+            )
+            assert conflicting_user is None
+            event = session.scalar(
+                select(StaffReviewEvent).where(
+                    StaffReviewEvent.openid == "fake-openid-race",
+                    StaffReviewEvent.member_contact_id == contact_id,
+                )
+            )
+            assert event is not None and event.event_type == "CONTACT_ALREADY_BOUND"
     finally:
         await client.aclose()
 

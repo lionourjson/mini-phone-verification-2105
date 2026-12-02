@@ -48,4 +48,4 @@ alembic upgrade head
 python -m pytest -q
 ```
 
-The test fixture checks the connected PostgreSQL server version and migration revision, and clears test rows before and after each fixture. It includes a UTC calendar-day rollover test for the five-attempt limit.
+The test fixture checks that PostgreSQL 16 is connected and migration `0002_unique_member_contact` is current, and clears test rows before and after each fixture. It includes a PostgreSQL unique-contact collision test and a UTC calendar-day rollover test for the five-attempt limit.

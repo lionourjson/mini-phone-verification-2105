@@ -4,6 +4,7 @@ import logging
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.mini.auth.limiter import DailyLimitExceeded, consume_daily_attempt
@@ -73,8 +74,8 @@ class PhoneVerificationService:
 
         if not contact.is_membership_active:
             user.auth_status = "unverified"
-            user.member_contact_id = contact.contact_id
-            user.enterprise_id = contact.enterprise_id
+            user.member_contact_id = None
+            user.enterprise_id = None
             user.enterprise_role = None
             self.session.commit()
             logger.info("phone_verify result=MEMBERSHIP_EXPIRED")
@@ -84,7 +85,21 @@ class PhoneVerificationService:
         user.member_contact_id = contact.contact_id
         user.enterprise_id = contact.enterprise_id
         user.enterprise_role = "admin" if contact.is_primary_contact else "member"
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as error:
+            constraint_name = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+            self.session.rollback()
+            if constraint_name != "uq_mini_users_member_contact_id":
+                raise
+            self.session.add(StaffReviewEvent(
+                org_id=self.org_id, site_id=self.site_id, event_type="CONTACT_ALREADY_BOUND",
+                openid=openid, member_contact_id=contact.contact_id,
+                created_by="phone-verify", updated_at=utcnow(),
+            ))
+            self.session.commit()
+            logger.info("phone_verify result=CONTACT_ALREADY_BOUND")
+            raise ContactAlreadyBound from None
         logger.info("phone_verify result=VERIFIED")
         return PhoneVerifyResponse(
             matched=True, reason=None, auth_status=user.auth_status,
